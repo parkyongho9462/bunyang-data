@@ -1,0 +1,19 @@
+# 접속 시험: 손으로 눌렀을 때만 돈다. 받은 자료는 올리지 않고 건수와 크기만 기록에 남긴다.
+name: 수집 시험
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python collect.py
+        env:
+          DATAGO_KEY: ${{ secrets.DATAGO_KEY }}
+          PYTHONUNBUFFERED: "1"
