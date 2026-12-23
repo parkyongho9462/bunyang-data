@@ -1,13 +1,16 @@
-# 접속 시험: 손으로 눌렀을 때만 돈다. 받은 자료는 올리지 않고 건수와 크기만 기록에 남긴다.
-name: 수집 시험
+name: 자료 수집
 on:
+  schedule:
+    - cron: "10 19 * * *"   # 매일 새벽 4시 10분 (한국 시간)
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: collect
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,4 +19,14 @@ jobs:
       - run: python collect.py
         env:
           DATAGO_KEY: ${{ secrets.DATAGO_KEY }}
+          GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
+      # 공개 저장소는 60일 동안 변경이 없으면 예약 실행이 꺼진다. 25일마다 날짜만 적어 막는다
+      - if: always()
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2160000 ]; then
+            date -u +%F > heartbeat.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add heartbeat.txt && git commit -m "예약 실행 유지" && git push
+          fi

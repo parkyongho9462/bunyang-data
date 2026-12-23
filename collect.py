@@ -1,15 +1,18 @@
-"""시험 수집: 공개 자료를 모아 파일로 만들고 크기를 잰다. (표준 라이브러리만 사용)
+"""전국 분양·실거래 공개 자료를 모아 릴리스 'data' 에 올린다. (표준 라이브러리만 사용)
 
-  py -3.14 collect/collect.py            인증키는 환경 변수 DATAGO_KEY 에서 읽는다
-  py -3.14 collect/collect.py --app-key  분양데스크에 저장해 둔 인증키를 읽기 전용으로 꺼내 쓴다 (그 밖의 자료는 읽지 않는다)
+- 청약홈: 전국 공고·주택형·경쟁률·특별공급·가점 전체를 매번 새로 받는다.
+- 아파트 매매 실거래: 최근 석 달은 매번, 그 전 달은 아직 없는 것만 한 번에 몇 달씩 채운다 (최대 36개월).
+- 파일을 먼저 올리고 manifest.json 을 마지막에 바꾼다. 받는 쪽은 manifest 의 sha256 으로 확인한다.
+- 받다가 실패하거나 건수가 갑자기 줄면 그 자료는 올리지 않고 어제 것을 그대로 둔다. 그리고 실패로 끝내 메일이 가게 한다.
 
-청약홈은 전체를, 실거래는 전국 시군구의 표본 달만 받아 1년 치를 어림한다. 결과는 collect/out 에 둔다.
-인증키는 화면과 파일에 남기지 않는다.
+환경 변수: DATAGO_KEY(인증키), GH_TOKEN·GITHUB_REPOSITORY(올리기). --dry 는 올리지 않고 out 폴더에만 만든다.
 """
 import argparse
 import gzip
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -17,80 +20,51 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-OUT = HERE / "out"
-sys.path.insert(0, str(HERE.parent / "backend" / "app"))
-from region_codes import SIGUNGU  # noqa: E402
+from region_codes import SIGUNGU
 
+OUT = Path(__file__).resolve().parent / "out"
 ODCLOUD = "https://api.odcloud.kr/api"
 RTMS = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTradeDev/getRTMSDataSvcAptTradeDev"
-HOME = [("notice", "분양 공고", "ApplyhomeInfoDetailSvc/v1/getAPTLttotPblancDetail"),
-        ("mdl", "주택형·분양가", "ApplyhomeInfoDetailSvc/v1/getAPTLttotPblancMdl"),
-        ("cmpet", "청약 경쟁률", "ApplyhomeInfoCmpetRtSvc/v1/getAPTLttotPblancCmpet"),
-        ("sps", "특별공급 신청", "ApplyhomeInfoCmpetRtSvc/v1/getAPTSpsplyReqstStus"),
-        ("score", "당첨 가점", "ApplyhomeInfoCmpetRtSvc/v1/getAptLttotPblancScore")]
+HOME = {"notice": "ApplyhomeInfoDetailSvc/v1/getAPTLttotPblancDetail", "mdl": "ApplyhomeInfoDetailSvc/v1/getAPTLttotPblancMdl", "cmpet": "ApplyhomeInfoCmpetRtSvc/v1/getAPTLttotPblancCmpet",
+        "sps": "ApplyhomeInfoCmpetRtSvc/v1/getAPTSpsplyReqstStus", "score": "ApplyhomeInfoCmpetRtSvc/v1/getAptLttotPblancScore"}
 TRADE_KEYS = ("aptNm", "umdNm", "excluUseAr", "floor", "dealAmount", "dealYear", "dealMonth", "dealDay", "buildYear", "cdealType", "dealingGbn")
-calls = 0
+KEEP, RECENT = 36, 3
+KST = timezone(timedelta(hours=9))
+now = lambda: datetime.now(KST).replace(tzinfo=None).isoformat(timespec="seconds")
+TAG = "data"
 
 
 class Failed(Exception):
     pass
 
 
-def app_key() -> str:
-    import base64
-    import ctypes
-    import sqlite3
-    from ctypes import wintypes
-
-    class Blob(ctypes.Structure):
-        _fields_ = [("n", wintypes.DWORD), ("p", ctypes.POINTER(ctypes.c_char))]
-
-    path = Path(os.environ["LOCALAPPDATA"]) / "분양데스크" / "desk.db"
-    if not path.exists():
-        return ""
-    con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-    try:
-        row = con.execute("select value from settings where key='datago_key'").fetchone()
-    finally:
-        con.close()
-    if not row or not row[0]:
-        return ""
-    raw = base64.b64decode(row[0])
-    src, out = Blob(len(raw), ctypes.cast(ctypes.create_string_buffer(raw, len(raw)), ctypes.POINTER(ctypes.c_char))), Blob()
-    if not ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(src), None, None, None, None, 0, ctypes.byref(out)):
-        return ""
-    free = ctypes.windll.kernel32.LocalFree
-    free.argtypes = [ctypes.c_void_p]
-    try:
-        return ctypes.string_at(out.p, out.n).decode()
-    finally:
-        free(ctypes.cast(out.p, ctypes.c_void_p))
+class Limit(Failed):
+    """하루 조회 한도. 더 부르지 않고 멈춘다."""
 
 
 def get(url: str, params: dict, key: str) -> bytes:
-    global calls
     full = url + "?" + urllib.parse.urlencode({**params, "serviceKey": key})
     why = ""
-    for attempt in range(3):
-        calls += 1
+    for attempt in range(4):
         try:
             with urllib.request.urlopen(urllib.request.Request(full, headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as res:
                 return res.read()
         except urllib.error.HTTPError as exc:   # 주소에 인증키가 들어 있으므로 예외 원문은 내보내지 않는다
             why = f"응답 {exc.code}"
-            if exc.code in (401, 403, 429):
-                break
+            if exc.code == 429:
+                raise Limit("하루 조회 한도 초과") from None
+            if exc.code in (401, 403):
+                raise Failed(f"인증키 또는 활용신청 확인 필요 ({exc.code})") from None
         except OSError as exc:
             why = f"연결 실패 ({type(exc).__name__})"
-        time.sleep(1 + attempt * 2)
-    raise Failed({"응답 401": "인증키가 맞지 않거나 활용신청이 안 됨 (401)", "응답 403": "활용신청이 안 됨 (403)", "응답 429": "하루 조회 한도 초과 (429)"}.get(why, why))
+        time.sleep(2 + attempt * 4)
+    raise Failed(why)
 
 
-def home(path: str, key: str) -> tuple[list[dict], int]:
+def home(path: str, key: str) -> list[dict]:
     out, page = [], 1
     while True:
         try:
@@ -101,8 +75,10 @@ def home(path: str, key: str) -> tuple[list[dict], int]:
             raise Failed(str(body.get("msg") or "응답 형식이 다름"))
         out += body["data"]
         total = int(body.get("totalCount") or 0)
-        if not body["data"] or len(out) >= total:
-            return out, total
+        if len(out) >= total:
+            return out
+        if not body["data"]:
+            raise Failed(f"전체 {total}줄 중 {len(out)}줄만 받음")
         page += 1
 
 
@@ -115,7 +91,8 @@ def trade(lawd: str, ym: str, key: str) -> list[list[str]]:
             raise Failed("응답 형식이 다름") from None
         code = (root.findtext("header/resultCode") or "").strip()
         if code not in ("00", "000"):
-            raise Failed(root.findtext(".//returnAuthMsg") or root.findtext("header/resultMsg") or "오류 응답")
+            msg = root.findtext(".//returnAuthMsg") or root.findtext("header/resultMsg") or "오류 응답"
+            raise (Limit if "LIMITED" in msg.upper() else Failed)(msg)
         items = root.findall("body/items/item")
         out += [[lawd, *((it.findtext(k) or "").strip() for k in TRADE_KEYS)] for it in items]
         if not items or page * 1000 >= int(root.findtext("body/totalCount") or 0):
@@ -123,74 +100,107 @@ def trade(lawd: str, ym: str, key: str) -> list[list[str]]:
         page += 1
 
 
-def save(name: str, data) -> tuple[int, int]:
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-    packed = gzip.compress(raw, 9)
-    (OUT / f"{name}.json.gz").write_bytes(packed)
-    return len(raw), len(packed)
+def trade_month(ym: str, key: str) -> list[list[str]]:
+    todo, rows, last = [c for c, _, _ in SIGUNGU], [], ""
+    for _ in range(3):   # 실패한 시군구만 다시
+        def one(code):
+            try:
+                return trade(code, ym, key)
+            except Failed as exc:
+                return exc
+        with ThreadPoolExecutor(4) as pool:
+            got = dict(zip(todo, pool.map(one, todo)))
+        for g in got.values():
+            if isinstance(g, Limit):
+                raise g
+            if isinstance(g, list):
+                rows += g
+            else:
+                last = str(g)
+        todo = [c for c, g in got.items() if not isinstance(g, list)]
+        if not todo:
+            return sorted(rows)
+        time.sleep(10)
+    raise Failed(f"시군구 {len(todo)}곳 실패: {last}")
 
 
-mb = lambda n: f"{n / 1024 / 1024:.2f}MB"
+def pack(name: str, data, rows: int) -> dict:
+    raw = gzip.compress(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(), 9, mtime=0)
+    (OUT / name).write_bytes(raw)
+    return {"file": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "rows": rows, "at": now()}
+
+
+def gh(*args, check=True):
+    return subprocess.run(["gh", *args, "-R", os.environ["GITHUB_REPOSITORY"]], check=check, capture_output=True, text=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--app-key", action="store_true")
-    ap.add_argument("--skip-trade", action="store_true")
+    ap.add_argument("--dry", action="store_true", help="올리지 않는다")
+    ap.add_argument("--fill", type=int, default=8, help="지난 달을 한 번에 몇 달 채울지")
     a = ap.parse_args()
-    key = os.environ.get("DATAGO_KEY", "").strip() or (app_key() if a.app_key else "")
+    key = urllib.parse.unquote(os.environ.get("DATAGO_KEY", "").strip())
     if not key:
-        print("인증키가 없습니다. DATAGO_KEY 를 넣거나 --app-key 로 실행하세요.")
+        print("인증키(DATAGO_KEY)가 없습니다.")
         return 2
-    if "%" in key:
-        key = urllib.parse.unquote(key)
     OUT.mkdir(exist_ok=True)
-    began, bad, home_total = time.time(), 0, 0
-    print("[청약홈 전체]", flush=True)
-    for name, label, path in HOME:
+    path = OUT / "manifest.json"
+    if not a.dry:
+        if gh("release", "view", TAG, check=False).returncode:
+            gh("release", "create", TAG, "--title", "자료", "--notes", "매일 새벽 자동으로 바뀌는 공개 자료입니다. 출처: 한국부동산원 청약홈, 국토교통부 실거래가 (공공데이터포털)")
+        elif "manifest.json" in gh("release", "view", TAG, "--json", "assets").stdout:
+            gh("release", "download", TAG, "-p", "manifest.json", "-D", str(OUT), "--clobber")   # 못 받으면 멈춘다. 빈 목록으로 덮어쓰면 안 된다
+    man = json.loads(path.read_text("utf-8")) if path.exists() else {"version": 1, "home": {}, "trades": {}}
+    bad = []
+
+    def publish(names):
+        path.write_text(json.dumps(man, ensure_ascii=False, indent=1), "utf-8")
+        if a.dry:
+            return
+        for group in ([str(OUT / n) for n in names], [str(path)]):
+            for attempt in range(3):
+                if group and gh("release", "upload", TAG, *group, "--clobber", check=False).returncode == 0:
+                    break
+                time.sleep(5)
+            else:
+                if group:
+                    raise SystemExit("릴리스에 올리지 못했습니다.")
+
+    new = {}
+    try:   # 다섯 가지가 서로 이어지므로 모두 받았을 때만 바꾼다
+        for name, p in HOME.items():
+            rows = home(p, key)
+            old = ((man["home"].get("files") or {}).get(name) or {}).get("rows", 0)
+            if len(rows) < max(1, old * 0.9):
+                raise Failed(f"{name} 건수가 줄어듦 ({old} → {len(rows)})")
+            new[name] = pack(f"{name}.json.gz", rows, len(rows))
+            print(f"청약홈 {name}: {len(rows):,}줄 {new[name]['size'] / 1e6:.2f}MB", flush=True)
+        man["home"] = {"at": now(), "files": new}
+        publish([f["file"] for f in new.values()])
+    except Failed as exc:
+        bad.append(f"청약홈: {exc}")
+        print(bad[-1], flush=True)
+
+    t = datetime.now(KST)
+    yms = [f"{y}{m + 1:02d}" for y, m in (divmod(t.year * 12 + t.month - 1 - i, 12) for i in range(KEEP))]
+    todo = yms[:RECENT] + [ym for ym in yms[RECENT:] if ym not in man["trades"]][:a.fill]
+    for ym in todo:
         try:
-            rows, total = home(path, key)
+            rows = trade_month(ym, key)
+            old = (man["trades"].get(ym) or {}).get("rows", 0)
+            if len(rows) < old * 0.9:
+                raise Failed(f"건수가 줄어듦 ({old} → {len(rows)})")
+            man["trades"][ym] = pack(f"trade_{ym}.json.gz", {"cols": ["lawd", *TRADE_KEYS], "rows": rows}, len(rows))
+            publish([f"trade_{ym}.json.gz"])
+            print(f"실거래 {ym}: {len(rows):,}건 {man['trades'][ym]['size'] / 1e6:.2f}MB", flush=True)
         except Failed as exc:
-            print(f"  {label}: 실패 - {exc}", flush=True)
-            bad += 1
-            continue
-        raw, packed = save(name, rows)
-        home_total += packed
-        short = "" if len(rows) >= total else f"  (전체 {total:,}줄 중 일부만 받음)"
-        bad += bool(short)
-        print(f"  {label}: {len(rows):,}줄, 원본 {mb(raw)}, 압축 {mb(packed)}{short}", flush=True)
-    print(f"  합계 압축 {mb(home_total)}", flush=True)
-    if not a.skip_trade:
-        today = date.today()
-        yms = []
-        for back in (3, 7, 11):   # 신고가 끝난 달을 계절별로 고르게
-            y, m = divmod(today.year * 12 + today.month - 1 - back, 12)
-            yms.append(f"{y}{m + 1:02d}")
-        print(f"[아파트 매매 실거래: 전국 {len(SIGUNGU)}개 시군구, 표본 {', '.join(yms)}]", flush=True)
-        try:   # 한 건 먼저: 안 되는 키로 수백 번 부르지 않는다
-            trade(SIGUNGU[0][0], yms[0], key)
-        except Failed as exc:
-            print(f"  실패 - {exc}")
-            bad, yms = bad + 1, []
-        sizes = []
-        for ym in yms:
-            def one(code):
-                try:
-                    return trade(code, ym, key)
-                except Failed as exc:
-                    return str(exc)
-            with ThreadPoolExecutor(4) as pool:
-                got = list(pool.map(one, [c for c, _, _ in SIGUNGU]))
-            errs = [g for g in got if isinstance(g, str)]
-            rows = [r for g in got if isinstance(g, list) for r in g]
-            raw, packed = save(f"trade_{ym}", {"cols": ["lawd", *TRADE_KEYS], "rows": rows})
-            print(f"  {ym}: {len(rows):,}건, 원본 {mb(raw)}, 압축 {mb(packed)}" + (f"  (시군구 {len(errs)}곳 실패: {errs[0]})" if errs else ""), flush=True)
-            bad += bool(errs)
-            if not errs:
-                sizes.append(packed)
-        if sizes:
-            print(f"  1년 치 어림 {mb(sum(sizes) / len(sizes) * 12)} (빠짐없이 받은 {len(sizes)}개 달 평균 × 12)")
-    print(f"조회 {calls:,}번, {time.time() - began:.0f}초" + (f", 문제 {bad}건" if bad else ", 문제 없음"))
+            print(f"실거래 {ym}: {exc}", flush=True)
+            if isinstance(exc, Limit) and ym not in yms[:RECENT]:
+                break   # 지난 달 채우기는 내일 이어서 한다
+            bad.append(f"실거래 {ym}: {exc}")
+            if isinstance(exc, Limit):
+                break
+    print("문제 없음" if not bad else "문제: " + " / ".join(bad))
     return 1 if bad else 0
 
 
