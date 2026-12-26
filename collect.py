@@ -32,6 +32,7 @@ HOME = {"notice": "ApplyhomeInfoDetailSvc/v1/getAPTLttotPblancDetail", "mdl": "A
         "sps": "ApplyhomeInfoCmpetRtSvc/v1/getAPTSpsplyReqstStus", "score": "ApplyhomeInfoCmpetRtSvc/v1/getAptLttotPblancScore"}
 TRADE_KEYS = ("aptNm", "umdNm", "excluUseAr", "floor", "dealAmount", "dealYear", "dealMonth", "dealDay", "buildYear", "cdealType", "dealingGbn")
 KEEP, RECENT = 36, 3
+MONTH_MAX, TOTAL_MAX, CALL_MAX = 15 * 60, 140 * 60, 90      # 초: 한 달치, 전체, 요청 하나. 포털이 느린 날 실행 제한(3시간)에 걸려 전부 버리는 일을 막는다
 KST = timezone(timedelta(hours=9))
 now = lambda: datetime.now(KST).replace(tzinfo=None).isoformat(timespec="seconds")
 TAG = "data"
@@ -41,17 +42,33 @@ class Failed(Exception):
     pass
 
 
+class Late(Failed):
+    """정해 둔 시간을 넘겼다. 그 달은 건너뛴다."""
+
+
 class Limit(Failed):
     """하루 조회 한도. 더 부르지 않고 멈춘다."""
 
 
-def get(url: str, params: dict, key: str) -> bytes:
+def read(res, stop: float) -> bytes:
+    """조금씩 끊겨 오는 응답은 소켓 제한 시간에 걸리지 않으므로 전체 시간도 본다."""
+    out = []
+    while chunk := res.read1(65536):
+        out.append(chunk)
+        if time.monotonic() > stop:
+            raise TimeoutError
+    return b"".join(out)
+
+
+def get(url: str, params: dict, key: str, until: float = float("inf")) -> bytes:
     full = url + "?" + urllib.parse.urlencode({**params, "serviceKey": key})
     why = ""
     for attempt in range(4):
+        if time.monotonic() > until:
+            raise Late(f"제한 시간 초과{f' ({why})' if why else ''}")
         try:
-            with urllib.request.urlopen(urllib.request.Request(full, headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as res:
-                return res.read()
+            with urllib.request.urlopen(urllib.request.Request(full, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as res:
+                return read(res, min(until, time.monotonic() + CALL_MAX))
         except urllib.error.HTTPError as exc:   # 주소에 인증키가 들어 있으므로 예외 원문은 내보내지 않는다
             why = f"응답 {exc.code}"
             if exc.code == 429:
@@ -82,11 +99,11 @@ def home(path: str, key: str) -> list[dict]:
         page += 1
 
 
-def trade(lawd: str, ym: str, key: str) -> list[list[str]]:
+def trade(lawd: str, ym: str, key: str, until: float = float("inf")) -> list[list[str]]:
     out, page = [], 1
     while True:
         try:
-            root = ET.fromstring(get(RTMS, {"LAWD_CD": lawd, "DEAL_YMD": ym, "pageNo": page, "numOfRows": 1000}, key))
+            root = ET.fromstring(get(RTMS, {"LAWD_CD": lawd, "DEAL_YMD": ym, "pageNo": page, "numOfRows": 1000}, key, until))
         except ET.ParseError:
             raise Failed("응답 형식이 다름") from None
         code = (root.findtext("header/resultCode") or "").strip()
@@ -100,12 +117,12 @@ def trade(lawd: str, ym: str, key: str) -> list[list[str]]:
         page += 1
 
 
-def trade_month(ym: str, key: str) -> list[list[str]]:
+def trade_month(ym: str, key: str, until: float = float("inf")) -> list[list[str]]:
     todo, rows, last = [c for c, _, _ in SIGUNGU], [], ""
     for _ in range(3):   # 실패한 시군구만 다시
         def one(code):
             try:
-                return trade(code, ym, key)
+                return trade(code, ym, key, until)
             except Failed as exc:
                 return exc
         with ThreadPoolExecutor(4) as pool:
@@ -120,6 +137,9 @@ def trade_month(ym: str, key: str) -> list[list[str]]:
         todo = [c for c, g in got.items() if not isinstance(g, list)]
         if not todo:
             return sorted(rows)
+        if time.monotonic() > until:
+            raise Late(f"제한 시간 초과. 시군구 {len(SIGUNGU) - len(todo)}/{len(SIGUNGU)}곳까지 받음, 마지막 사유: {last}")
+        print(f"실거래 {ym}: 시군구 {len(todo)}곳 다시 시도 ({last})", flush=True)
         time.sleep(10)
     raise Failed(f"시군구 {len(todo)}곳 실패: {last}")
 
@@ -139,6 +159,7 @@ def main() -> int:
     ap.add_argument("--dry", action="store_true", help="올리지 않는다")
     ap.add_argument("--fill", type=int, default=8, help="지난 달을 한 번에 몇 달 채울지")
     a = ap.parse_args()
+    began = time.monotonic()
     key = urllib.parse.unquote(os.environ.get("DATAGO_KEY", "").strip())
     if not key:
         print("인증키(DATAGO_KEY)가 없습니다.")
@@ -184,16 +205,24 @@ def main() -> int:
     t = datetime.now(KST)
     yms = [f"{y}{m + 1:02d}" for y, m in (divmod(t.year * 12 + t.month - 1 - i, 12) for i in range(KEEP))]
     todo = yms[:RECENT] + [ym for ym in yms[RECENT:] if ym not in man["trades"]][:a.fill]
+    late = 0
     for ym in todo:
+        t0 = time.monotonic()
+        if t0 - began > TOTAL_MAX or late >= 2:      # 두 달 잇따라 늦으면 포털이 느린 날이다. 나머지는 내일 받는다
+            bad.append(f"실거래 {ym}부터 받지 못함: {'포털 응답이 느림' if late >= 2 else '전체 시간 초과'}")
+            print(bad[-1], flush=True)
+            break
         try:
-            rows = trade_month(ym, key)
+            rows = trade_month(ym, key, min(t0 + MONTH_MAX, began + TOTAL_MAX))
+            late = 0
             old = (man["trades"].get(ym) or {}).get("rows", 0)
             if len(rows) < old * 0.9:
                 raise Failed(f"건수가 줄어듦 ({old} → {len(rows)})")
             man["trades"][ym] = pack(f"trade_{ym}.json.gz", {"cols": ["lawd", *TRADE_KEYS], "rows": rows}, len(rows))
             publish([f"trade_{ym}.json.gz"])
-            print(f"실거래 {ym}: {len(rows):,}건 {man['trades'][ym]['size'] / 1e6:.2f}MB", flush=True)
+            print(f"실거래 {ym}: {len(rows):,}건 {man['trades'][ym]['size'] / 1e6:.2f}MB, {time.monotonic() - t0:.0f}초", flush=True)
         except Failed as exc:
+            late = late + 1 if isinstance(exc, Late) else 0
             print(f"실거래 {ym}: {exc}", flush=True)
             if isinstance(exc, Limit) and ym not in yms[:RECENT]:
                 break   # 지난 달 채우기는 내일 이어서 한다
